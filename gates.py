@@ -3,13 +3,11 @@
 """
 Gates module — httpx transport + bounded rotation.
 
-Design:
-  * check_shopify_api rotates up to `max_attempts` times per card.
-  * Proxy rotates on transport / 429 errors; site rotates on captcha / dead-site.
-  * Bans are scaled to pool size — small pools recover fast, big pools stay clean.
-  * ORDER_PREVENTED / FAILED / ORDER_FAILED classify as DECLINED (real gateway).
-  * GIFT_CARD_PRICE_MUST_BE_GREATER_THAN_0 classifies as ERROR (merchant config).
-  * Stripe / Razorpay / generic gates all use 60s timeouts + retry + rotation.
+Key fixes in this version:
+  * step3/step6 exceptions are SITE issues (retryable), not proxy deaths.
+  * reason field from API is read to distinguish "shop unreachable" vs "proxy dead".
+  * 429 RATE LIMITED : PROXY ERROR → short proxy ban + site ban, not global 300s.
+  * step1:Timeout is ambiguous — reason field decides proxy vs site.
 """
 
 import json
@@ -32,7 +30,7 @@ warnings.filterwarnings("ignore", message="Unverified HTTPS request")
 # ENDPOINTS
 # ============================================================================
 SHOPIFY_API_ENDPOINT = "http://91.244.197.173:8080/shopify"
-CARD_API_BASE        = "http://2.25.67.110:5001"
+CARD_API_BASE        = "http://91.244.197.173:5001"
 RAZORPAY_API_URL     = "http://91.244.197.173:5003/check"
 RAZORPAY_API_KEY     = "Novaop"
 MIDASBUY_API         = "http://72.62.16.52:8080/check"
@@ -52,7 +50,6 @@ _HTTP = httpx.Client(
     follow_redirects=False,
 )
 
-# 60s per attempt — Stripe live calls routinely take 40-55s under load.
 _HTTP_API = httpx.Client(
     timeout=httpx.Timeout(60.0, connect=15.0),
     limits=_HTTP_LIMITS,
@@ -70,12 +67,13 @@ _BAN_LOCK   = threading.Lock()
 
 PROXY_BAN_429_CEILING    = 300
 PROXY_BAN_DEAD_CEILING   = 300
+PROXY_BAN_SHORT_429      = 30     # NEW — per-site 429, brief proxy cooldown
 SITE_BAN_CAPTCHA_CEILING = 300
 SITE_BAN_DEAD_CEILING    = 1800
+SITE_BAN_RATELIMIT       = 180    # NEW — rate-limited sites
 
 
 def _proxy_ban_time_for_pool(pool_size: int, ceiling: int) -> int:
-    """Small pools get short bans so proxies come back fast."""
     if pool_size <= 0:
         return ceiling
     if pool_size <= 5:
@@ -125,7 +123,6 @@ def _ban_site(s: str, seconds: int) -> None:
 
 def _pick_proxy(pool: List[str], exclude: Optional[set] = None,
                 relax: bool = True) -> Optional[str]:
-    """Pick a live proxy. If all banned, fall back to the least-banned one."""
     if not pool:
         return None
     exclude = exclude or set()
@@ -184,24 +181,41 @@ _RE_CAPTCHA = re.compile(
     re.I
 )
 
+# ─── SITE-SIDE ERRORS ───
+# These are the site's fault. Proxy is fine. Ban the site, keep the proxy.
 _RE_DEAD_SITE = re.compile(
     r'\b410\b|cart permalink returned|not a shopify|no product found'
     r'|product not found|shop not found|invalid shop|missing shop',
     re.I
 )
 
+# NEW: step3 / step6 = checkout proposal/ID extraction failed = broken site
+_RE_STEP3_SITE_ERR = re.compile(
+    r'step3:exception|step3:timeout|step3:impersonateerror|step3:proxyerror'
+    r'|step3:sslerror|step3:connecterror|step3:connectionerror'
+    r'|step6:exception|step6:timeout'
+    r'|missing proposal|missing submit id|missing stableid'
+    r'|missing buildid|missing sourcetoken'
+    r'|no ids in \d+ candidates',
+    re.I
+)
+
+# ─── PROXY-SIDE ERRORS ───
+# step1:Exception / step1:Timeout = first fetch failed.
+# Reason field decides if it's the proxy or the site.
+# step9/step10 = checkout-phase proxy failure.
 _RE_DEAD_PROXY = re.compile(
     r'impersonate|impersonating|impersonateerror'
     r'|curl:\s*\(56\)|connect tunnel failed|proxy dead|proxy error|proxyerror'
     r'|connection refused|remote end closed|no route to host|connect timeout'
     r'|connectionerror|sslerror|connecterror|readtimeout|read timeout'
-    r'|step1:exception|step9:exception|step10:exception'
-    r'|step6:exception|step3:exception'
-    r'|step1:timeout|step9:timeout|step10:timeout|step6:timeout|step3:timeout'
+    r'|step9:exception|step10:exception'
+    r'|step1:timeout|step9:timeout|step10:timeout'
     r'|step1:impersonateerror|step9:impersonateerror|step10:impersonateerror'
     r'|step1:proxyerror|step9:proxyerror|step10:proxyerror'
     r'|step1:sslerror|step9:sslerror|step10:sslerror'
     r'|step1:connecterror|step9:connectionerror|step10:connectionerror'
+    # NOTE: step3:* / step6:* removed — now handled by _RE_STEP3_SITE_ERR
     r'|product fetch failed'
     r'|all sites failed|all_sites_failed|all attempts exhausted'
     r'|no live site|no-site'
@@ -217,18 +231,39 @@ _RE_SERVICE_TRANSIENT = re.compile(
 
 
 def _classify(text: str) -> str:
-    """Return RATE_LIMIT / CAPTCHA / DEAD_SITE / DEAD_PROXY / SERVICE_ERR / OK."""
+    """
+    Return RATE_LIMIT / CAPTCHA / DEAD_SITE / DEAD_PROXY / SERVICE_ERR / OK.
+
+    Order matters. step3/step6 (site-side) is checked BEFORE proxy-side,
+    because step3:Exception often carries proxy-ish substrings.
+    """
     t = text or ''
+
+    # 1) Site-side checkout errors first
+    if _RE_STEP3_SITE_ERR.search(t):
+        return 'DEAD_SITE'
+
+    # 2) 429 — but "Product fetch failed: 429 RATE LIMITED : PROXY ERROR"
+    #    also matched by DEAD_PROXY. RATE_LIMIT checked first.
     if _RE_429.search(t):
         return 'RATE_LIMIT'
+
+    # 3) Captcha — site challenge
     if _RE_CAPTCHA.search(t):
         return 'CAPTCHA'
+
+    # 4) Hard site errors (410, cart permalink, no product)
     if _RE_DEAD_SITE.search(t):
         return 'DEAD_SITE'
+
+    # 5) Proxy-side
     if _RE_DEAD_PROXY.search(t):
         return 'DEAD_PROXY'
+
+    # 6) Transient service errors
     if _RE_SERVICE_TRANSIENT.search(t):
         return 'SERVICE_ERR'
+
     return 'OK'
 
 
@@ -245,13 +280,10 @@ _RE_LIVE = re.compile(
     r'INSUFFICIENT'
     r'|INCORRECT_CVC|INCORRECT\s+CVC|INCORRECT_CVV|INCORRECT\s+CVV'
     r'|INCORRECT_ZIP|INCORRECT\s+ZIP'
-    r'|INCORRECT_ADDRESS|INCORRECT\s+ADDRESS', 
+    r'|INCORRECT_ADDRESS|INCORRECT\s+ADDRESS',
     re.I
 )
 
-# PATCHED: merchant-side config errors → ERROR (not card decline).
-# These mean "the SITE is misconfigured", not "the CARD is bad".
-# Fires BEFORE _RE_DECLINE_STRICT so mixed responses still resolve to ERROR.
 _RE_MERCHANT_ERR = re.compile(
     r'GIFT_CARD_PRICE_MUST_BE_GREATER_THAN_0'
     r'|GIFT\s+CARD\s+PRICE\s+MUST\s+BE\s+GREATER\s+THAN\s+0'
@@ -273,7 +305,6 @@ _RE_DECLINE_STRICT = re.compile(
     r'|GENERIC_ERROR|PROCESSING_ERROR|INVALID_NUMBER|INVALID_EXPIRY'
     r'|BRAND_NOT_SUPPORTED|CREDIT_CARD_BRAND_IS_NOT_SUPPORTED'
     r'|INVALID_PURCHASE_TYPE|PAYMENT_METHOD_UNSUPPORTED'
-    # GIFT_CARD_PRICE_MUST_BE_GREATER_THAN_0 removed — now in _RE_MERCHANT_ERR
     r'|OUT_OF_STOCK|INVENTORY_RESERVATION_FAILURE'
     r'|THE_SUM_OF_PROPOSED_PAYMENTS'
     r'|ORDER_PREVENTED|ORDER\s+PREVENTED'
@@ -305,7 +336,6 @@ def _classify_response_text(api_status: str, api_response: str) -> str:
         return 'APPROVED'
     if _RE_LIVE.search(combined):
         return 'APPROVED'
-    # NEW: merchant config errors win over decline patterns
     if _RE_MERCHANT_ERR.search(combined):
         return 'ERROR'
     if _RE_DECLINE_STRICT.search(combined):
@@ -316,7 +346,7 @@ def _classify_response_text(api_status: str, api_response: str) -> str:
 
 
 # ============================================================================
-# RETRY DECORATOR (legacy — used by braintree/authorizenet/midasbuy)
+# RETRY DECORATOR (legacy)
 # ============================================================================
 def with_retries(max_attempts=3):
     def decorator(func):
@@ -401,19 +431,23 @@ def _shopify_api_raw(site_url: str, cc: str, proxy: Optional[str]) -> Dict[str, 
     except httpx.TimeoutException:
         return {'Response': 'Service timeout', 'status': 'ERROR',
                 'gateway': 'Shopify', 'price': '0.00',
-                'site': site_url, 'raw_response': 'timeout'}
+                'site': site_url, 'reason': '',
+                'raw_response': 'timeout'}
     except httpx.ConnectError as e:
         return {'Response': 'Service temporarily unavailable', 'status': 'ERROR',
                 'gateway': 'Shopify', 'price': '0.00',
-                'site': site_url, 'raw_response': _scrub(str(e))}
+                'site': site_url, 'reason': '',
+                'raw_response': _scrub(str(e))}
     except httpx.HTTPStatusError as e:
         return {'Response': f'Service error ({e.response.status_code})',
                 'status': 'ERROR', 'gateway': 'Shopify', 'price': '0.00',
-                'site': site_url, 'raw_response': _scrub(str(e))}
+                'site': site_url, 'reason': '',
+                'raw_response': _scrub(str(e))}
     except Exception as e:
         return {'Response': 'Service error', 'status': 'ERROR',
                 'gateway': 'Shopify', 'price': '0.00',
-                'site': site_url, 'raw_response': _scrub(str(e))}
+                'site': site_url, 'reason': '',
+                'raw_response': _scrub(str(e))}
 
     api_response = str(data.get('Response', 'Unknown'))
     api_status   = str(data.get('status', 'Unknown'))
@@ -441,7 +475,7 @@ def _tried_pairs_set(tried: set, kind: str) -> set:
 
 
 # ============================================================================
-# CHECK_SHOPIFY_API — rotation loop
+# CHECK_SHOPIFY_API — rotation loop with reason-aware classification
 # ============================================================================
 def check_shopify_api(site_url: str, cc: str, proxy: Optional[str] = None,
                       all_proxies: Optional[List[str]] = None,
@@ -449,7 +483,7 @@ def check_shopify_api(site_url: str, cc: str, proxy: Optional[str] = None,
                       max_attempts: int = 3) -> Dict[str, Any]:
     """
     Rotating single-card check.
-    Transport errors rotate proxy; captcha rotates site; 500/timeout retries.
+    Reads both Response text AND reason field to correctly attribute failures.
     """
     max_attempts = max(1, int(max_attempts))
 
@@ -472,7 +506,6 @@ def check_shopify_api(site_url: str, cc: str, proxy: Optional[str] = None,
             sites_pool = [cur_site]
 
         for attempt in range(max_attempts):
-            # pick proxy
             if all_proxies:
                 if cur_proxy is None or _proxy_banned(cur_proxy):
                     cur_proxy = _pick_proxy(
@@ -481,7 +514,6 @@ def check_shopify_api(site_url: str, cc: str, proxy: Optional[str] = None,
                 if cur_proxy is None:
                     cur_proxy = _pick_proxy(all_proxies, relax=True)
 
-            # pick site
             if sites_pool:
                 if cur_site is None or _site_banned(cur_site):
                     cur_site = _pick_site(
@@ -497,6 +529,7 @@ def check_shopify_api(site_url: str, cc: str, proxy: Optional[str] = None,
                     'gateway': 'Shopify',
                     'price': '0.00',
                     'site': site_url,
+                    'reason': 'no-site',
                     'raw_response': 'no-site',
                 }
 
@@ -510,36 +543,60 @@ def check_shopify_api(site_url: str, cc: str, proxy: Optional[str] = None,
             result = _shopify_api_raw(cur_site, cc, cur_proxy)
             last_result = result
             resp_text = str(result.get('Response', ''))
+            reason    = str(result.get('reason', '')).lower()
             status    = result.get('status', 'ERROR')
 
+            # Real gateway answer → return
             if status in ('APPROVED', 'DECLINED'):
                 if _classify(resp_text) == 'OK':
                     return result
 
             cls = _classify(resp_text)
 
-            if cls == 'RATE_LIMIT':
-                if cur_proxy:
-                    _ban_proxy(cur_proxy, proxy_ban_429)
-                cur_proxy = None
-                continue
-
-            if cls == 'CAPTCHA':
-                _ban_site(cur_site, SITE_BAN_CAPTCHA_CEILING)
-                cur_site = None
-                continue
-
+            # ── SITE-SIDE: step3/step6 errors, cart permalink 410, no product ──
             if cls == 'DEAD_SITE':
                 _ban_site(cur_site, SITE_BAN_DEAD_CEILING)
                 cur_site = None
                 continue
 
+            # ── RATE LIMIT: distinguish per-site 429 from real proxy 429 ──
+            if cls == 'RATE_LIMIT':
+                # "Product fetch failed: 429 RATE LIMITED : PROXY ERROR"
+                # means the SITE rate-limited this proxy. Ban site briefly,
+                # short-cooldown proxy, keep proxy in pool.
+                if 'product fetch failed' in reason or 'rate limited : proxy error' in resp_text.lower():
+                    _ban_site(cur_site, SITE_BAN_RATELIMIT)
+                    if cur_proxy:
+                        _ban_proxy(cur_proxy, PROXY_BAN_SHORT_429)
+                    cur_proxy = None
+                    cur_site  = None
+                    continue
+                # Genuine proxy-side 429
+                if cur_proxy:
+                    _ban_proxy(cur_proxy, proxy_ban_429)
+                cur_proxy = None
+                continue
+
+            # ── CAPTCHA: site challenge ──
+            if cls == 'CAPTCHA':
+                _ban_site(cur_site, SITE_BAN_CAPTCHA_CEILING)
+                cur_site = None
+                continue
+
+            # ── DEAD_PROXY: read reason to confirm proxy vs site ──
             if cls == 'DEAD_PROXY':
+                # "step1:Timeout | shop unreachable" → actually a site issue
+                if 'shop unreachable' in reason or 'retryable' in reason:
+                    _ban_site(cur_site, SITE_BAN_DEAD_CEILING)
+                    cur_site = None
+                    continue
+                # "step1:Timeout | proxy dead" or actual transport failures
                 if cur_proxy:
                     _ban_proxy(cur_proxy, proxy_ban_dead)
                 cur_proxy = None
                 continue
 
+            # ── SERVICE_ERR: transient API-side ──
             if cls == 'SERVICE_ERR':
                 if cur_proxy:
                     _ban_proxy(cur_proxy, proxy_ban_dead)
@@ -547,6 +604,7 @@ def check_shopify_api(site_url: str, cc: str, proxy: Optional[str] = None,
                 cur_site  = None
                 continue
 
+            # ── Unknown → rotate everything ──
             cur_proxy = None
             cur_site  = None
             continue
@@ -559,6 +617,7 @@ def check_shopify_api(site_url: str, cc: str, proxy: Optional[str] = None,
             'gateway': 'Shopify',
             'price': '0.00',
             'site': site_url,
+            'reason': 'exhausted',
             'raw_response': 'exhausted',
         }
 
@@ -580,7 +639,7 @@ def process_shopify_api_response(api_response: Dict[str, Any],
 
 
 # ============================================================================
-# GENERIC CARD-API CALLER (60s + retry + rotation)
+# GENERIC CARD-API CALLER
 # ============================================================================
 def _call_self_api(endpoint: str, cc: str, proxy: Optional[str] = None,
                    all_proxies: Optional[List[str]] = None,
@@ -644,7 +703,7 @@ def _call_self_api(endpoint: str, cc: str, proxy: Optional[str] = None,
 
 
 # ============================================================================
-# STRIPE AUTH — 60s per attempt, retry + rotation
+# STRIPE AUTH
 # ============================================================================
 def check_stripe_auth(cc: str, proxy: Optional[str] = None,
                       all_proxies: Optional[List[str]] = None,
@@ -709,7 +768,7 @@ def check_stripe_auth(cc: str, proxy: Optional[str] = None,
 
 
 # ============================================================================
-# STRIPE CHARGE — 60s per attempt, retry + rotation
+# STRIPE CHARGE
 # ============================================================================
 def check_stripe_charge(cc: str, proxy: Optional[str] = None,
                         all_proxies: Optional[List[str]] = None,
