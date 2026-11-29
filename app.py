@@ -1,36 +1,17 @@
 #!/usr/bin/env python3
-# app.py — NOVA v3 · preflight proxy check + self-healing fail counters
+# app.py — NOVA v4 · all-sites-checked, no fast fails
 #
-# Key behavior:
-#   • Preflight: all pool proxies connectivity-tested before site validation.
-#     Dead ones cooled immediately (5s instead of 90s per site).
-#   • Full pool: verified AND unverified proxies both get used.
-#   • Fail counter: 3 consecutive fails → cool 30 min + demote from verified.
-#   • Success: reset fail counter, promote to verified.
+# Key changes vs v3:
+#   • PASS 1: every URL gets up to 5 distinct proxies × 3 CCs = 15 attempts.
+#   • PASS 2: URLs that still hit NETWORK_ERROR retry with 10 more attempts.
+#   • NETWORK_ERROR → 60s SOFT penalty, not 30-min hard cool.
+#   • CAPTCHA and CAT_INVALID responses count as PROXY SUCCESS (proxy worked).
+#   • Preflight: 3 targets × 2 attempts × 12s. Only soft-fails on total death.
+#   • FAIL_THRESHOLD raised 3 → 5.
 #
 # VALID site responses (only these saved):
 #   FRAUD_SUSPECTED · RISK_REJECTED · CARD_DECLINED · 3DS_AUTHENTICATION · PROCESSING_ERROR
 # CAPTCHA → separate pool. Everything else dropped.
-#
-# COMMANDS:
-#   /start                help menu
-#   /cleanfile            extract URLs from junk → clean .txt
-#   /addurls              validate URLs with 3 CCs
-#   /cleansites           re-validate existing pool
-#   /listsites            view valid site pool
-#   /rmsites              remove ALL valid sites
-#   /listcap              view CAPTCHA pool
-#   /clearcap             wipe CAPTCHA pool
-#   /uploadproxies        upload proxies → connectivity test → save live
-#   /addproxies           inline add or trigger file upload
-#   /listproxies          view with ✅ / 🟢 / ⏳ + fail counts
-#   /cleanproxy           retest proxies, keep reachable
-#   /cleanproxies         alias
-#   /rmproxies            remove ALL proxies
-#   /resetfails           clear fail counters
-#   /resetverified        clear verified registry
-#   /msh                  Shopify mass check
-#   /stop                 stop running validation
 
 import os, re, json, time, html, random, threading, queue, socket
 import requests, telebot, urllib3
@@ -42,7 +23,7 @@ from pymongo import MongoClient
 from pymongo.server_api import ServerApi
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
-socket.setdefaulttimeout(30)
+socket.setdefaulttimeout(60)
 
 import logging
 logging.basicConfig(level=logging.INFO, format='%(asctime)s [%(levelname)s] %(message)s', datefmt='%H:%M:%S')
@@ -114,14 +95,24 @@ _NET_ERROR_MATCHERS = (
     'INTERNAL SERVER ERROR',
 )
 
-# proper 5xx regex
 _RE_5XX = re.compile(r'\b5\d{2}\b')
 
-COOLDOWN_SECONDS = 1800  # 30 min
-FAIL_THRESHOLD = 3       # consecutive fails → cool + demote
-BATCH_SIZE = 500
-MAX_WORKERS = 40
-PREFLIGHT_WORKERS = 100
+# ─── tunables ───
+HARD_COOLDOWN_SECONDS = 1800     # 30 min — only after 5 hard gateway fails
+SOFT_COOLDOWN_SECONDS = 60       # 60 s   — after a network blip
+FAIL_THRESHOLD        = 5        # consecutive hard fails → hard cool
+PREFLIGHT_TIMEOUT     = 12
+PREFLIGHT_TARGETS     = (
+    "https://api.ipify.org?format=json",
+    "https://httpbin.org/ip",
+    "https://ifconfig.me/ip",
+)
+PREFLIGHT_WORKERS     = 100
+
+PROXY_ATTEMPTS_PASS1  = 5        # distinct proxies per CC per URL in pass 1
+PROXY_ATTEMPTS_PASS2  = 5        # distinct proxies per CC per URL in pass 2
+BATCH_SIZE            = 500
+MAX_WORKERS           = 40
 
 bot = telebot.TeleBot(BOT_TOKEN, num_threads=30)
 
@@ -222,9 +213,9 @@ if _need:
     save_json(SITES_FILE, sites_data)
 
 _need = False
-for uid, e in user_proxies_data.items():
+for uid_, e in user_proxies_data.items():
     if isinstance(e, list):
-        user_proxies_data[uid] = {"shopify": e, "razorpay": []}
+        user_proxies_data[uid_] = {"shopify": e, "razorpay": []}
         _need = True
     else:
         e.setdefault('shopify', []); e.setdefault('razorpay', [])
@@ -356,35 +347,50 @@ def _sub_gate(message):
 
 
 # ═══════════════════════════════════════════════════════════════════
-# COOLDOWN + VERIFIED + FAIL COUNTERS (self-healing)
+# COOLDOWN / SOFT-FAIL / VERIFIED
 # ═══════════════════════════════════════════════════════════════════
 _cooldown_lock = threading.Lock()
-_cooldowns = {}
+_cooldowns = {}                                  # hard cool
+
+_soft_lock = threading.Lock()
+_soft_fails = {}                                 # short penalty
 
 _verified_lock = threading.Lock()
 
 _fail_lock = threading.Lock()
 _fail_counts = {}
 
-# stats per validation run
 _run_stats_lock = threading.Lock()
-_run_stats = {"proxies_cooled_during_run": 0}
+_run_stats = {"proxies_cooled_during_run": 0, "proxies_soft_failed_during_run": 0}
 
 
 def is_proxy_cooled(proxy):
+    now = time.time()
     with _cooldown_lock:
         until = _cooldowns.get(proxy, 0)
-        if until > time.time():
+        if until > now:
             return True
         if proxy in _cooldowns:
             _cooldowns.pop(proxy, None)
-        return False
+    with _soft_lock:
+        until = _soft_fails.get(proxy, 0)
+        if until > now:
+            return True
+        if proxy in _soft_fails:
+            _soft_fails.pop(proxy, None)
+    return False
 
 
-def cooldown_proxy(proxy, seconds=COOLDOWN_SECONDS):
+def cooldown_proxy(proxy, seconds=HARD_COOLDOWN_SECONDS):
     if not proxy: return
     with _cooldown_lock:
         _cooldowns[proxy] = time.time() + seconds
+
+
+def soft_fail_proxy(proxy, seconds=SOFT_COOLDOWN_SECONDS):
+    if not proxy: return
+    with _soft_lock:
+        _soft_fails[proxy] = time.time() + seconds
 
 
 def is_proxy_verified(proxy):
@@ -411,9 +417,16 @@ def demote_verified(proxy):
         save_json(VERIFIED_FILE, verified_proxies)
 
 
-def record_proxy_failure(proxy):
-    """Increment fail counter. At threshold: cool + demote."""
+def record_proxy_failure(proxy, reason=None):
+    """
+    Network errors → soft 60s penalty. Only gateway fails touch hard counter.
+    """
     if not proxy: return
+    if reason == CAT_NET_ERR:
+        soft_fail_proxy(proxy)
+        with _run_stats_lock:
+            _run_stats["proxies_soft_failed_during_run"] += 1
+        return
     should_cool = False
     with _fail_lock:
         count = _fail_counts.get(proxy, 0) + 1
@@ -426,14 +439,15 @@ def record_proxy_failure(proxy):
         demote_verified(proxy)
         with _run_stats_lock:
             _run_stats["proxies_cooled_during_run"] += 1
-        logger.info(f"🔒 Cooled after {FAIL_THRESHOLD} fails: {proxy}")
+        logger.info(f"🔒 Cooled after {FAIL_THRESHOLD} hard fails: {proxy}")
 
 
 def record_proxy_success(proxy, response):
-    """Reset fail counter and verify."""
     if not proxy: return
     with _fail_lock:
         _fail_counts.pop(proxy, None)
+    with _soft_lock:
+        _soft_fails.pop(proxy, None)
     mark_proxy_verified(proxy, response)
 
 
@@ -443,17 +457,21 @@ def get_fail_count(proxy):
 
 
 def cooled_count():
+    now = time.time()
+    hard = soft = 0
     with _cooldown_lock:
-        now = time.time()
-        return sum(1 for t in _cooldowns.values() if t > now)
+        hard = sum(1 for t in _cooldowns.values() if t > now)
+    with _soft_lock:
+        soft = sum(1 for t in _soft_fails.values() if t > now)
+    return hard + soft
 
 
-def pick_good_proxy(uid, gate="shopify"):
-    """Full pool, skip cooled. Verified and unverified both usable."""
+def pick_good_proxy(uid, gate="shopify", tried=None):
     up = read_user_proxies(uid)
     pool = up.get(gate, [])
     if not pool: return None
-    usable = [p for p in pool if not is_proxy_cooled(p)]
+    tried = tried or set()
+    usable = [p for p in pool if p not in tried and not is_proxy_cooled(p)]
     if not usable: return None
     return random.choice(usable)
 
@@ -522,35 +540,41 @@ def parse_proxy_lines(text):
     return out
 
 
-def test_proxy_connectivity(proxy, timeout=8):
-    """Fast connectivity check — used in preflight."""
-    norm = normalize_proxy(proxy)
-    if not norm: return False
+def _proxy_url(norm):
     parts = norm.split(':')
     if len(parts) == 2:
-        url = f"http://{parts[0]}:{parts[1]}"
-    elif len(parts) == 4:
-        url = f"http://{parts[2]}:{parts[3]}@{parts[0]}:{parts[1]}"
-    else:
-        return False
-    try:
-        r = requests.get("https://api.ipify.org?format=json",
-            proxies={"http": url, "https": url},
-            timeout=timeout, verify=False)
-        return r.status_code == 200
-    except Exception:
-        return False
+        return f"http://{parts[0]}:{parts[1]}"
+    if len(parts) == 4:
+        return f"http://{parts[2]}:{parts[3]}@{parts[0]}:{parts[1]}"
+    return None
+
+
+def test_proxy_connectivity(proxy, timeout=PREFLIGHT_TIMEOUT, attempts=2):
+    """Multi-target, multi-attempt. Fails only if ALL targets fail."""
+    norm = normalize_proxy(proxy)
+    if not norm: return False
+    url = _proxy_url(norm)
+    if not url: return False
+    for _ in range(attempts):
+        for target in PREFLIGHT_TARGETS:
+            try:
+                r = requests.get(target,
+                    proxies={"http": url, "https": url},
+                    timeout=timeout, verify=False)
+                if r.status_code < 500:
+                    return True
+            except Exception:
+                continue
+    return False
 
 
 def preflight_proxies(uid, chat_id, proxies):
-    """
-    Test all proxies in parallel (5s timeout, 100 workers).
-    Dead ones cooled immediately. Returns list of live proxies.
-    """
+    """Multi-target, 12s, soft-fail only. Never hard-cools."""
     if not proxies:
         return []
     status = safe_send(bot.send_message, chat_id,
-        f"🔎 <b>Preflight:</b> checking <b>{len(proxies)}</b> proxies…",
+        f"🔎 <b>Preflight:</b> {len(proxies)} proxies "
+        f"(3 targets × 2 attempts × {PREFLIGHT_TIMEOUT}s)…",
         parse_mode='HTML')
     tested = 0
     live = []
@@ -558,26 +582,26 @@ def preflight_proxies(uid, chat_id, proxies):
     last_upd = time.time()
 
     def _w(p):
-        return p, test_proxy_connectivity(p, timeout=5)
+        return p, test_proxy_connectivity(p)
 
     with ThreadPoolExecutor(max_workers=PREFLIGHT_WORKERS) as ex:
         futs = [ex.submit(_w, p) for p in proxies]
         for fut in as_completed(futs):
             tested += 1
             try:
-                p, ok = fut.result(timeout=15)
+                p, ok = fut.result(timeout=90)
             except Exception:
                 continue
             if ok:
                 with lock: live.append(p)
             else:
-                cooldown_proxy(p)  # dead → cool 30 min
+                soft_fail_proxy(p)     # 60s only — not 30min
             now = time.time()
             if status and (now - last_upd) >= 3:
                 try:
                     safe_send(bot.edit_message_text,
                         f"🔎 <b>Preflight:</b> {tested}/{len(proxies)}\n"
-                        f"✅ Live: <b>{len(live)}</b> · 🔒 Cooled: <b>{tested - len(live)}</b>",
+                        f"✅ Live: <b>{len(live)}</b> · ⚠️ Soft-failed: <b>{tested - len(live)}</b>",
                         chat_id, status.message_id, parse_mode='HTML')
                     last_upd = now
                 except Exception:
@@ -587,7 +611,8 @@ def preflight_proxies(uid, chat_id, proxies):
         try:
             safe_send(bot.edit_message_text,
                 f"🔎 <b>Preflight done</b>\n"
-                f"✅ Live: <b>{len(live)}</b> / {len(proxies)}",
+                f"✅ Live: <b>{len(live)}</b> / {len(proxies)}\n"
+                f"<i>Failed ones soft-cooled 60s.</i>",
                 chat_id, status.message_id, parse_mode='HTML')
             time.sleep(1)
             safe_send(bot.delete_message, chat_id, status.message_id)
@@ -757,16 +782,17 @@ def _run_cleanfile(message, raw):
 
 
 # ═══════════════════════════════════════════════════════════════════
-# PROGRESS FORMATTER
+# PROGRESS
 # ═══════════════════════════════════════════════════════════════════
-def _fmt_progress(stats, done, total, preflight_note=""):
+def _fmt_progress(stats, done, total, preflight_note="", phase="PROCESSING"):
     pct = done / total if total else 0
     filled = int(12 * pct)
     bar = '█' * filled + '▒' * (12 - filled)
     with _run_stats_lock:
         cooled_run = _run_stats["proxies_cooled_during_run"]
+        soft_run = _run_stats["proxies_soft_failed_during_run"]
     return (
-        f"<b>PROCESSING....</b>{preflight_note}\n"
+        f"<b>{phase}....</b>{preflight_note}\n"
         f"<code>{bar} {done}/{total}</code>\n\n"
         f"CARD_DECLINED :- {stats[CAT_DECLINE]}\n"
         f"3DS_AUTHENTICATION :- {stats[CAT_3DS]}\n"
@@ -776,12 +802,59 @@ def _fmt_progress(stats, done, total, preflight_note=""):
         f"CAPTCHA_REQUIRED :- {stats[CAT_CAPTCHA]} <i>(→ /listcap)</i>\n"
         f"OTHER_INVALID :- {stats[CAT_INVALID]} <i>(removed)</i>\n"
         f"NETWORK_ERROR :- {stats[CAT_NET_ERR]}\n\n"
-        f"🔒 Cooling: {cooled_count()} · Cooled this run: {cooled_run}"
+        f"🔒 Cooling: {cooled_count()} · hard: {cooled_run} · soft: {soft_run}"
     )
 
 
 # ═══════════════════════════════════════════════════════════════════
-# SITE VALIDATION (with preflight + self-healing)
+# CORE — validate ONE url against its available proxies
+# ═══════════════════════════════════════════════════════════════════
+def _validate_url_once(url, uid, live_pool, max_proxies_per_cc):
+    """
+    Returns (url, cat, response, gateway).
+    Rotates proxies across max_proxies_per_cc distinct attempts per CC.
+    """
+    tried = set()
+    for cc in SITE_VALIDATION_CCS:
+        if validation_stop.get(uid):
+            return None
+        for _attempt in range(max_proxies_per_cc):
+            if validation_stop.get(uid):
+                return None
+            proxy = pick_good_proxy(uid, tried=tried)
+            if not proxy:
+                return (url, CAT_NET_ERR, 'no fresh proxy available', 'Shopify Payments')
+            tried.add(proxy)
+            try:
+                api_resp = check_shopify_api(url, cc, proxy,
+                    all_proxies=live_pool, all_sites=[url], max_attempts=1)
+            except Exception:
+                record_proxy_failure(proxy, reason=CAT_NET_ERR)
+                continue
+            if not api_resp or not isinstance(api_resp, dict):
+                record_proxy_failure(proxy, reason=CAT_NET_ERR)
+                continue
+            rt, _st, gw = process_shopify_api_response(api_resp, '0.00')
+            cat = classify_site_response(rt)
+
+            if cat in VALID_CATEGORIES:
+                record_proxy_success(proxy, cat)
+                return (url, cat, rt[:120], gw)
+            if cat == CAT_CAPTCHA:
+                # Proxy worked — site is gated. Don't punish proxy.
+                record_proxy_success(proxy, CAT_CAPTCHA)
+                return (url, cat, rt[:120], gw)
+            if cat == CAT_NET_ERR:
+                record_proxy_failure(proxy, reason=CAT_NET_ERR)
+                continue
+            # CAT_INVALID — real gateway reply. Proxy is fine.
+            record_proxy_success(proxy, cat)
+            return (url, cat, rt[:120], gw)
+    return (url, CAT_NET_ERR, 'all attempts failed', 'Shopify Payments')
+
+
+# ═══════════════════════════════════════════════════════════════════
+# SITE VALIDATION — two passes
 # ═══════════════════════════════════════════════════════════════════
 def _run_site_validation(message, raw):
     uid = message.from_user.id
@@ -800,7 +873,6 @@ def _run_site_validation(message, raw):
             parse_mode='HTML')
         return
 
-    # ─── PREFLIGHT ───
     safe_send(bot.reply_to, message,
         f"🚀 Starting validation\n"
         f"📥 URLs: <b>{len(urls)}</b>\n"
@@ -815,21 +887,22 @@ def _run_site_validation(message, raw):
             parse_mode='HTML')
         return
 
-    # reset run stats
     with _run_stats_lock:
         _run_stats["proxies_cooled_during_run"] = 0
+        _run_stats["proxies_soft_failed_during_run"] = 0
 
     validation_stop[uid] = False
     stats = {CAT_DECLINE: 0, CAT_3DS: 0, CAT_FRAUD: 0, CAT_RISK: 0,
              CAT_PROC_ERR: 0, CAT_CAPTCHA: 0, CAT_INVALID: 0, CAT_NET_ERR: 0}
     lock = threading.Lock()
-    verified_count = [0]
     results_valid = []
     results_captcha = []
+    retry_urls = []
 
     status = safe_send(bot.send_message, message.chat.id,
         _fmt_progress(stats, 0, len(urls),
-                      f"\n✅ Preflight live proxies: {len(live_pool)}"),
+                      f"\n✅ Preflight live proxies: {len(live_pool)}",
+                      phase="PROCESSING"),
         parse_mode='HTML')
     if not status:
         return
@@ -838,43 +911,7 @@ def _run_site_validation(message, raw):
     last_upd = [time.time()]
     saved_buffer = [0]
 
-    def _worker(url):
-        for cc in SITE_VALIDATION_CCS:
-            if validation_stop.get(uid):
-                return None
-            proxy = pick_good_proxy(uid)
-            if not proxy:
-                return (url, CAT_NET_ERR, 'no proxy available')
-            try:
-                api_resp = check_shopify_api(url, cc, proxy,
-                    all_proxies=live_pool, all_sites=[url], max_attempts=1)
-            except Exception:
-                record_proxy_failure(proxy)
-                continue
-            if not api_resp or not isinstance(api_resp, dict):
-                record_proxy_failure(proxy)
-                continue
-            rt, _st, gw = process_shopify_api_response(api_resp, '0.00')
-            cat = classify_site_response(rt)
-
-            if cat in VALID_CATEGORIES:
-                record_proxy_success(proxy, cat)
-                with lock:
-                    verified_count[0] += 1
-                return (url, cat, rt[:120], gw)
-            if cat == CAT_CAPTCHA:
-                record_proxy_failure(proxy)
-                return (url, cat, rt[:120])
-            if cat == CAT_NET_ERR:
-                record_proxy_failure(proxy)
-                continue
-            # CAT_INVALID — real gateway response, just not a wanted category.
-            # Proxy worked → reset fails but do NOT verify
-            with _fail_lock:
-                _fail_counts.pop(proxy, None)
-            return (url, cat, rt[:120])
-        return (url, CAT_NET_ERR, 'all attempts failed')
-
+    # ─── PASS 1 ───
     total = len(urls)
     for batch_start in range(0, total, BATCH_SIZE):
         if validation_stop.get(uid):
@@ -882,50 +919,118 @@ def _run_site_validation(message, raw):
         batch = urls[batch_start:batch_start + BATCH_SIZE]
 
         with ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:
-            futs = {ex.submit(_worker, u): u for u in batch}
+            futs = {
+                ex.submit(_validate_url_once, u, uid, live_pool, PROXY_ATTEMPTS_PASS1): u
+                for u in batch
+            }
             for fut in as_completed(futs):
                 processed[0] += 1
                 try:
-                    r = fut.result(timeout=90)
+                    r = fut.result(timeout=300)
                 except Exception:
-                    r = (futs[fut], CAT_NET_ERR, 'exception')
+                    r = (futs[fut], CAT_NET_ERR, 'timeout', 'Shopify Payments')
                 if not r:
                     continue
-                if len(r) == 4:
-                    url, cat, resp, gw = r
-                else:
-                    url, cat, resp = r
-                    gw = "Shopify Payments"
+                url, cat, resp, gw = r
 
                 with lock:
                     stats[cat] = stats.get(cat, 0) + 1
                     if cat in VALID_CATEGORIES:
                         results_valid.append((url, cat, resp, gw))
                         saved_buffer[0] += 1
-                        # debounced save every 25
                         if saved_buffer[0] % 25 == 0:
-                            try:
-                                save_json(SITES_FILE, sites_data)
-                            except Exception:
-                                pass
+                            try: save_json(SITES_FILE, sites_data)
+                            except Exception: pass
                     elif cat == CAT_CAPTCHA:
                         results_captcha.append((url, resp))
+                    elif cat == CAT_NET_ERR:
+                        retry_urls.append(url)
 
                 now = time.time()
                 if now - last_upd[0] >= 4:
                     try:
                         safe_send(bot.edit_message_text,
-                            _fmt_progress(stats, processed[0], total),
-                            message.chat.id, status.message_id,
-                            parse_mode='HTML')
+                            _fmt_progress(stats, processed[0], total,
+                                          phase="PASS 1"),
+                            message.chat.id, status.message_id, parse_mode='HTML')
                         last_upd[0] = now
                     except Exception:
                         pass
 
-    # final save
-    added_valid = sum(1 for u, c, r, g in results_valid if save_site_validated(u, c, r, g))
+    # ─── PASS 2 — retry NETWORK_ERROR urls ───
+    if retry_urls and not validation_stop.get(uid):
+        # Snapshot retry list, then remove them from NET_ERR stat so pass-2
+        # results replace them cleanly.
+        retry_batch = list(dict.fromkeys(retry_urls))
+        with lock:
+            stats[CAT_NET_ERR] = max(0, stats[CAT_NET_ERR] - len(retry_batch))
+            retry_urls.clear()
+
+        # Reset soft fails so freshly recovered proxies can be reused
+        with _soft_lock:
+            _soft_fails.clear()
+
+        pass2_done = 0
+        pass2_total = len(retry_batch)
+        if status:
+            try:
+                safe_send(bot.edit_message_text,
+                    _fmt_progress(stats, processed[0], total,
+                                  f"\n🔁 Pass 2: retrying {pass2_total} URLs",
+                                  phase="PASS 2"),
+                    message.chat.id, status.message_id, parse_mode='HTML')
+            except Exception:
+                pass
+
+        for batch_start in range(0, pass2_total, BATCH_SIZE):
+            if validation_stop.get(uid):
+                break
+            batch = retry_batch[batch_start:batch_start + BATCH_SIZE]
+
+            with ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:
+                futs = {
+                    ex.submit(_validate_url_once, u, uid, live_pool, PROXY_ATTEMPTS_PASS2): u
+                    for u in batch
+                }
+                for fut in as_completed(futs):
+                    pass2_done += 1
+                    try:
+                        r = fut.result(timeout=300)
+                    except Exception:
+                        r = (futs[fut], CAT_NET_ERR, 'timeout', 'Shopify Payments')
+                    if not r:
+                        continue
+                    url, cat, resp, gw = r
+
+                    with lock:
+                        stats[cat] = stats.get(cat, 0) + 1
+                        if cat in VALID_CATEGORIES:
+                            results_valid.append((url, cat, resp, gw))
+                            saved_buffer[0] += 1
+                            if saved_buffer[0] % 25 == 0:
+                                try: save_json(SITES_FILE, sites_data)
+                                except Exception: pass
+                        elif cat == CAT_CAPTCHA:
+                            results_captcha.append((url, resp))
+
+                    now = time.time()
+                    if now - last_upd[0] >= 4:
+                        try:
+                            safe_send(bot.edit_message_text,
+                                _fmt_progress(stats, processed[0], total,
+                                              f"\n🔁 Pass 2: {pass2_done}/{pass2_total}",
+                                              phase="PASS 2"),
+                                message.chat.id, status.message_id, parse_mode='HTML')
+                            last_upd[0] = now
+                        except Exception:
+                            pass
+
+    # ─── save ───
+    added_valid = sum(1 for u, c, r, g in results_valid
+                      if save_site_validated(u, c, r, g))
     skipped = len(results_valid) - added_valid
-    added_cap = sum(1 for u, r in results_captcha if save_site_captcha(u, r))
+    added_cap = sum(1 for u, r in results_captcha
+                    if save_site_captcha(u, r))
     save_json(SITES_FILE, sites_data)
     save_json(CAPTCHA_FILE, captcha_sites_data)
 
@@ -934,6 +1039,7 @@ def _run_site_validation(message, raw):
 
     with _run_stats_lock:
         cooled_run = _run_stats["proxies_cooled_during_run"]
+        soft_run = _run_stats["proxies_soft_failed_during_run"]
 
     final = (
         f"<b>✅ VALIDATION DONE{stopped_txt}</b>\n"
@@ -952,8 +1058,8 @@ def _run_site_validation(message, raw):
         f"  NETWORK_ERROR: {stats[CAT_NET_ERR]}\n\n"
         f"➕ Added: {added_valid} · dupes: {skipped}\n"
         f"🔒 CAPTCHA added: {added_cap}\n"
-        f"✅ Verified proxies (cumulative): {verified_count[0]}\n"
-        f"🔒 Proxies cooled this run: {cooled_run}\n\n"
+        f"🔒 Hard-cooled this run: {cooled_run}\n"
+        f"⚠️ Soft-cooled this run: {soft_run}\n\n"
         f"🌐 Valid pool: {len(sites_data.get('sites', []))}\n"
         f"🔒 CAPTCHA pool: {len(captcha_sites_data.get('sites', []))}"
     )
@@ -974,7 +1080,8 @@ def _run_proxy_upload(message, raw):
         safe_send(bot.reply_to, message, "❌ No valid proxies.")
         return
     status = safe_send(bot.send_message, message.chat.id,
-        f"🧪 Connectivity test on <b>{len(parsed)}</b> proxies…",
+        f"🧪 Connectivity test on <b>{len(parsed)}</b> proxies "
+        f"(multi-target, {PREFLIGHT_TIMEOUT}s)…",
         parse_mode='HTML')
     if not status:
         return
@@ -984,14 +1091,14 @@ def _run_proxy_upload(message, raw):
 
     def _w(item):
         p, g = item
-        return p, g, test_proxy_connectivity(p, timeout=8)
+        return p, g, test_proxy_connectivity(p)
 
     with ThreadPoolExecutor(max_workers=100) as ex:
         futs = [ex.submit(_w, item) for item in parsed]
         for fut in as_completed(futs):
             tested += 1
             try:
-                p, g, ok = fut.result(timeout=20)
+                p, g, ok = fut.result(timeout=90)
             except Exception:
                 continue
             if ok:
@@ -1080,6 +1187,7 @@ def _revalidate_pool(chat_id, uid, sites):
 
     with _run_stats_lock:
         _run_stats["proxies_cooled_during_run"] = 0
+        _run_stats["proxies_soft_failed_during_run"] = 0
 
     status = safe_send(bot.send_message, chat_id,
         f"🧹 Re-testing <b>{len(sites)}</b> sites…", parse_mode='HTML')
@@ -1089,33 +1197,35 @@ def _revalidate_pool(chat_id, uid, sites):
     last_upd = time.time()
 
     def _w(s):
+        tried = set()
         for cc in SITE_VALIDATION_CCS:
-            proxy = pick_good_proxy(uid)
-            if not proxy:
-                return s, CAT_NET_ERR, 'no proxy'
-            try:
-                api_resp = check_shopify_api(s['url'], cc, proxy,
-                    all_proxies=live_pool, all_sites=[s['url']], max_attempts=1)
-                if not api_resp or not isinstance(api_resp, dict):
-                    record_proxy_failure(proxy)
-                    continue
-                rt, _st, gw = process_shopify_api_response(api_resp, '0.00')
-                cat = classify_site_response(rt)
-                if cat in VALID_CATEGORIES:
+            for _ in range(PROXY_ATTEMPTS_PASS1):
+                proxy = pick_good_proxy(uid, tried=tried)
+                if not proxy:
+                    return s, CAT_NET_ERR, 'no fresh proxy'
+                tried.add(proxy)
+                try:
+                    api_resp = check_shopify_api(s['url'], cc, proxy,
+                        all_proxies=live_pool, all_sites=[s['url']], max_attempts=1)
+                    if not api_resp or not isinstance(api_resp, dict):
+                        record_proxy_failure(proxy, reason=CAT_NET_ERR)
+                        continue
+                    rt, _st, gw = process_shopify_api_response(api_resp, '0.00')
+                    cat = classify_site_response(rt)
+                    if cat in VALID_CATEGORIES:
+                        record_proxy_success(proxy, cat)
+                        return s, cat, rt[:120]
+                    if cat == CAT_CAPTCHA:
+                        record_proxy_success(proxy, CAT_CAPTCHA)
+                        return s, cat, rt[:120]
+                    if cat == CAT_NET_ERR:
+                        record_proxy_failure(proxy, reason=CAT_NET_ERR)
+                        continue
                     record_proxy_success(proxy, cat)
                     return s, cat, rt[:120]
-                if cat == CAT_CAPTCHA:
-                    record_proxy_failure(proxy)
-                    return s, cat, rt[:120]
-                if cat == CAT_NET_ERR:
-                    record_proxy_failure(proxy)
+                except Exception:
+                    record_proxy_failure(proxy, reason=CAT_NET_ERR)
                     continue
-                with _fail_lock:
-                    _fail_counts.pop(proxy, None)
-                return s, cat, rt[:120]
-            except Exception:
-                record_proxy_failure(proxy)
-                continue
         return s, CAT_NET_ERR, 'all failed'
 
     with ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:
@@ -1123,7 +1233,7 @@ def _revalidate_pool(chat_id, uid, sites):
         for fut in as_completed(futs):
             tested += 1
             try:
-                s, cat, resp = fut.result(timeout=90)
+                s, cat, resp = fut.result(timeout=300)
             except Exception:
                 continue
             with lock:
@@ -1180,7 +1290,7 @@ def cmd_start(message):
 
         f"<b>📁 SITES</b>\n"
         f"<code>/cleanfile</code> — extract URLs from junk\n"
-        f"<code>/addurls</code> — validate URLs (3-CC, with preflight)\n"
+        f"<code>/addurls</code> — validate URLs (multi-proxy, 2-pass)\n"
         f"<code>/cleansites</code> — re-validate pool\n"
         f"<code>/listsites</code> — view valid pool\n"
         f"<code>/rmsites</code> — wipe all sites\n"
@@ -1208,9 +1318,10 @@ def cmd_start(message):
         f"• PROCESSING_ERROR\n\n"
 
         f"<b>SELF-HEALING:</b>\n"
-        f"Preflight kills dead proxies in 5s.\n"
-        f"3 fails → cool + demote.\n"
-        f"Success → verify.\n\n"
+        f"Pass 1: 5 proxies × 3 CCs = 15 attempts / URL.\n"
+        f"Pass 2: NETWORK_ERROR URLs retry 5 more proxies × 3 CCs.\n"
+        f"Soft-cool 60s on network errors. Hard-cool 30m after 5 gateway fails.\n"
+        f"CAPTCHA + OTHER_INVALID = proxy success (proves the tunnel works).\n\n"
 
         f"<i>⚡ NOVA · <a href='tg://user?id={DARKS_ID}'>Unknownop</a></i>"
     )
@@ -1267,8 +1378,8 @@ def cmd_addurls(message):
     safe_send(bot.reply_to, message,
         "<b>🧪 ADD & VALIDATE URLS</b>\n\n"
         "Send a <b>.txt</b> of URLs.\n\n"
-        "Preflight first — dead proxies killed in 5s each.\n"
-        "Then 3-CC validation with self-healing pool.\n\n"
+        "PASS 1 — 5 proxies × 3 CCs = 15 attempts per URL.\n"
+        "PASS 2 — NETWORK_ERROR URLs retry 15 more.\n\n"
         "Only these get saved:\n"
         "• FRAUD_SUSPECTED\n"
         "• RISK_REJECTED\n"
@@ -1426,7 +1537,7 @@ def cmd_addproxies(message):
     if not norm:
         safe_send(bot.reply_to, message, "❌ Invalid format.")
         return
-    if not test_proxy_connectivity(norm, timeout=8):
+    if not test_proxy_connectivity(norm):
         safe_send(bot.reply_to, message,
             f"❌ Unreachable: <code>{html.escape(norm)}</code>", parse_mode='HTML')
         return
@@ -1498,7 +1609,7 @@ def cmd_listproxies(message):
 
 
 # ═══════════════════════════════════════════════════════════════════
-# /cleanproxy + /cleanproxies
+# /cleanproxy
 # ═══════════════════════════════════════════════════════════════════
 @bot.message_handler(commands=['cleanproxy', 'cleanproxies'])
 def cmd_cleanproxy(message):
@@ -1515,14 +1626,14 @@ def cmd_cleanproxy(message):
     lock = threading.Lock()
     last_upd = time.time()
 
-    def _w(p): return p, test_proxy_connectivity(p, timeout=8)
+    def _w(p): return p, test_proxy_connectivity(p)
 
     with ThreadPoolExecutor(max_workers=100) as ex:
         futs = [ex.submit(_w, p) for p in all_p]
         for fut in as_completed(futs):
             tested += 1
             try:
-                p, ok = fut.result(timeout=20)
+                p, ok = fut.result(timeout=90)
             except Exception:
                 continue
             if ok:
@@ -1579,8 +1690,12 @@ def cmd_resetfails(message):
     with _cooldown_lock:
         c = len(_cooldowns)
         _cooldowns.clear()
+    with _soft_lock:
+        s = len(_soft_fails)
+        _soft_fails.clear()
     safe_send(bot.reply_to, message,
-        f"✅ Cleared <b>{n}</b> fail counters + <b>{c}</b> cooldowns.",
+        f"✅ Cleared <b>{n}</b> fail counters · "
+        f"<b>{c}</b> hard cooldowns · <b>{s}</b> soft penalties.",
         parse_mode='HTML')
 
 
