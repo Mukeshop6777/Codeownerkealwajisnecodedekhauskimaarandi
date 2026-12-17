@@ -31,7 +31,7 @@ warnings.filterwarnings("ignore", message="Unverified HTTPS request")
 # ============================================================================
 # ENDPOINTS
 # ============================================================================
-SHOPIFY_API_ENDPOINT = "http://91.244.197.173:8080/shopify"
+SHOPIFY_API_ENDPOINT = "https://shopi-api-ku99.onrender.com/shopify"
 CARD_API_BASE        = "http://91.244.197.173:5001"
 RAZORPAY_API_URL     = "http://91.244.197.173:5003/check"
 RAZORPAY_API_KEY     = "Novaop"
