@@ -4,6 +4,8 @@
 Gates module — httpx transport + bounded rotation.
 
 Current state:
+  * NEW API FORMAT: {Gateway, Price, Response, RawResponse, Status, Currency}
+  * Old lowercase format also supported as fallback.
   * STEP6_THROTTLED / THROTTLED are classified as RATE_LIMIT → proxy ban + rotate.
   * Proxy is MANDATORY on every API call. Never sent empty.
   * _pick_proxy can never return None when pool is non-empty.
@@ -201,8 +203,6 @@ def _ensure_proxy(all_proxies: List[str], exclude: Optional[set] = None) -> Opti
 # ============================================================================
 # TRANSPORT CLASSIFIER
 # ============================================================================
-# _RE_429 now catches STEP6_THROTTLED and bare THROTTLED so the rotation
-# loop bans the proxy and moves to a fresh one.
 _RE_429 = re.compile(
     r'\b429\b'
     r'|rate[ _-]?limit'
@@ -274,7 +274,6 @@ def _classify(text: str) -> str:
     if _RE_STEP3_SITE_ERR.search(t):
         return 'DEAD_SITE'
 
-    # STEP6_THROTTLED / THROTTLED / 429 all land here → proxy ban + rotate.
     if _RE_429.search(t):
         return 'RATE_LIMIT'
 
@@ -355,22 +354,80 @@ _RE_TRANSPORT_ERR = re.compile(
 
 
 def _classify_response_text(api_status: str, api_response: str) -> str:
+    """
+    Classify a Shopify API response.
+
+    New API format (capitalized keys):
+        Status field can be: "Dead", "Live", "Charged", "Approved", "Error",
+                             "3DS", "OTP", ...
+        Response field contains specific error code (e.g. "CARD_DECLINED").
+
+    Old API format (lowercase keys):
+        status field: "APPROVED" / "DECLINED" / "ERROR"
+        Response field: specific error code.
+
+    Order of checks (most specific first):
+        1. CHARGED/ORDER_PLACED signals → APPROVED
+        2. 3DS/OTP/challenge → DECLINED (card live but can't charge)
+        3. Merchant errors → ERROR
+        4. NEW: Status="Dead" → DECLINED (explicit API classification)
+        5. LIVE signals in Response (insufficient/cvv/zip) → APPROVED
+        6. Strong decline codes → DECLINED
+        7. NEW: Status="Live" → APPROVED
+        8. NEW: Status="Error" → ERROR
+        9. Transport errors → ERROR
+        10. Fallback → ERROR
+    """
     status_up = (api_status or '').upper().strip()
     body      = api_response or ''
     combined  = f"{status_up} {body}"
 
+    # ── 1. CHARGED / ORDER_PLACED — success ──
     if _RE_COOKED.search(combined):
         return 'APPROVED'
-    if status_up == 'APPROVED' or status_up.startswith('APPROVED'):
+    if status_up in ('CHARGED', 'APPROVED', 'PAYMENT_SUCCESS', 'PURCHASED'):
         return 'APPROVED'
-    if _RE_LIVE.search(combined):
-        return 'APPROVED'
+
+    # ── 2. 3DS / OTP / Challenge — card live but auth required ──
+    if status_up in ('3DS', '3DS_AUTHENTICATION', 'OTP', 'OTP_REQUIRED',
+                     'CHALLENGE_REQUIRED', 'AUTHENTICATION_REQUIRED'):
+        return 'DECLINED'
+    if '3DS_AUTHENTICATION' in combined or 'AUTHENTICATION_REQUIRED' in combined:
+        return 'DECLINED'
+    if 'OTP_REQUIRED' in combined or 'CHALLENGE_REQUIRED' in combined:
+        return 'DECLINED'
+    if 'ACTION_REQUIRED' in combined:
+        return 'DECLINED'
+
+    # ── 3. Merchant / product errors — retryable ──
     if _RE_MERCHANT_ERR.search(combined):
         return 'ERROR'
+
+    # ── 4. NEW API: Status="Dead" → explicit invalid card ──
+    if status_up == 'DEAD':
+        return 'DECLINED'
+
+    # ── 5. LIVE signals from Response field (card is valid, wrong info) ──
+    if _RE_LIVE.search(combined):
+        return 'APPROVED'
+
+    # ── 6. Strong decline codes from Response field ──
     if _RE_DECLINE_STRICT.search(combined):
         return 'DECLINED'
+
+    # ── 7. NEW API: Status="Live" → card is valid ──
+    if status_up == 'LIVE':
+        return 'APPROVED'
+
+    # ── 8. NEW API: Status="Error" → API-level error, retryable ──
+    if status_up == 'ERROR':
+        return 'ERROR'
+
+    # ── 9. Transport / service errors ──
     if _RE_TRANSPORT_ERR.search(combined):
         return 'ERROR'
+
+    # ── 10. Fallback ──
     return 'ERROR'
 
 
@@ -483,11 +540,20 @@ def _shopify_api_raw(site_url: str, cc: str, proxy: Optional[str]) -> Dict[str, 
                 'site': site_url, 'reason': '',
                 'raw_response': _scrub(str(e))}
 
-    api_response = str(data.get('Response', 'Unknown'))
-    api_status   = str(data.get('status', 'Unknown'))
-    gateway      = data.get('gateway', 'Shopify Payments')
-    price        = str(data.get('price', '0.00'))
-    reason       = str(data.get('reason', ''))
+    # ── Parse BOTH new (capitalized) and old (lowercase) formats ──
+    # New API format:
+    #   {"Gateway":"Shopify Payments","Price":"$5.00 [Prod: $5.00 | Ship: FREE]",
+    #    "Response":"CARD_DECLINED","RawResponse":"CARD_DECLINED",
+    #    "Status":"Dead","Currency":"USD"}
+    # Old API format:
+    #   {"Response":"...","status":"...","gateway":"...","price":"...","reason":"..."}
+    api_response = str(data.get('Response', data.get('response', 'Unknown')))
+    api_status   = str(data.get('Status',   data.get('status',   'Unknown')))
+    gateway      = data.get('Gateway',      data.get('gateway',  'Shopify Payments'))
+    price        = str(data.get('Price',    data.get('price',    '0.00')))
+    reason       = str(data.get('Reason',   data.get('reason',   '')))
+    currency     = str(data.get('Currency', data.get('currency', 'USD')))
+    raw_resp     = data.get('RawResponse',  data.get('raw_response', ''))
 
     our_status = _classify_response_text(api_status, api_response)
 
@@ -496,6 +562,7 @@ def _shopify_api_raw(site_url: str, cc: str, proxy: Optional[str]) -> Dict[str, 
         'status': our_status,
         'gateway': gateway,
         'price': price,
+        'currency': currency,
         'site': site_url,
         'reason': reason,
         'raw_response': data,
